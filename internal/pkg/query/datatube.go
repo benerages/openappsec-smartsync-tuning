@@ -8,6 +8,8 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"hash/fnv"
+	"net"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -125,7 +127,11 @@ func NewAdapter(ctx context.Context, c Configuration, g GenQueries, driver drive
 		return nil, err
 	}
 
-	server := fmt.Sprintf("postgres://%s:%s@%s:%v/", dbUser, pass, dbHost, dbPort)
+	server := func(database string) string { // the password may contain any character
+		dsn := url.URL{Scheme: "postgres", User: url.UserPassword(dbUser, pass), Host: net.JoinHostPort(dbHost, dbPort),
+			Path: "/" + database, RawQuery: url.Values{"sslmode": {sslMode}}.Encode()}
+		return dsn.String()
+	}
 	const dbName = "i2datatubeschemasecurityeventlogsv03"
 	log.WithContext(ctx).Infof("db name: %s on %s:%s", dbName, dbHost, dbPort)
 
@@ -134,10 +140,14 @@ func NewAdapter(ctx context.Context, c Configuration, g GenQueries, driver drive
 		tenant = configured
 	}
 
+	rootDB := openPool(driver, server(""))
+	rootDB.SetMaxOpenConns(1) // it is needed once
+	rootDB.SetMaxIdleConns(0)
+
 	return &Adapter{
 		config: c, tenantsLock: &sync.Mutex{}, genQuery: g, tenant: tenant,
-		db:     openPool(driver, server+dbName+"?sslmode="+sslMode),
-		rootDB: openPool(driver, server+"?sslmode="+sslMode),
+		db:     openPool(driver, server(dbName)),
+		rootDB: rootDB,
 	}, nil
 }
 
@@ -225,6 +235,7 @@ func (qa *Adapter) GeneralLogQuery(ctx context.Context, tenantID string) (models
 			[]string{models.FieldNameTenantID, models.FieldNameAssetID}, convertGroupedDataToGeneralStatsData)
 		if err != nil {
 			errChan <- err
+			return
 		}
 		genStatsCh <- resp
 	}()
@@ -234,6 +245,7 @@ func (qa *Adapter) GeneralLogQuery(ctx context.Context, tenantID string) (models
 			[]string{models.FieldNameTenantID, models.FieldNameAssetID}, convertGroupedDataToElapsedTimeStatsData)
 		if err != nil {
 			errChan <- err
+			return
 		}
 		elapsedTimesCh <- elapsedTimes
 	}()
@@ -242,6 +254,7 @@ func (qa *Adapter) GeneralLogQuery(ctx context.Context, tenantID string) (models
 			[]string{models.FieldNameTenantID, models.FieldNameAssetID}, convertGroupedDataToElapsedTimeStatsData)
 		if err != nil {
 			errChan <- err
+			return
 		}
 		totalRequestsCh <- totalRequests
 	}()
@@ -348,10 +361,10 @@ func (qa *Adapter) GetNumOfRequests(ctx context.Context, tenantID string) (int64
 	if err != nil {
 		return 0, errors.Wrap(err, "failed to query")
 	}
-	if len(rows) == 0 || rows[0][0] == nil {
+	if len(rows) == 0 || rows[0][1] == nil { // the tenant and the number
 		return 0, errors.Errorf("no data found for dataset %v", tenantID).SetClass(errors.ClassNotFound)
 	}
-	return rows[0][0].(int64), nil
+	return rows[0][1].(int64), nil
 }
 
 // TuneLogQuery sends a query on all tables in a dataset looking for tuning data

@@ -197,3 +197,10 @@ func TestSlashAtTheEndOfAssetIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewReportsStorageErrors(t *testing.T) {
+	s := &storage{readError: errors.New("status 500")}
+	if got, err := NewStandAlone(nil, nil, s, nil, s, nil).GetTuningEventsReview(context.Background(), "T", "A", ""); err == nil {
+		t.Errorf("no error, but %s", got)
+	}
+}

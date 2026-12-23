@@ -15,9 +15,9 @@ trap 'exit 1' INT TERM
 docker network create --internal "$name" >/dev/null
 docker run -d --name "$name-storage" --network "$name" --network-alias storage --user root \
   --tmpfs /db "$upstream/smartsync-shared-files:1.1.38" >/dev/null
-docker run -d --name "$name-db" --network "$name" --network-alias db -e POSTGRES_PASSWORD=db-secret postgres:18-alpine >/dev/null
+docker run -d --name "$name-db" --network "$name" --network-alias db -e POSTGRES_PASSWORD=db-secret/50%@# postgres:18-alpine >/dev/null
 docker run -d --name "$name-tuning" --network "$name" --network-alias tuning --restart unless-stopped -e SHARED_STORAGE_HOST=storage \
-  -e QUERY_DB_HOST=db -e QUERY_DB_USER=postgres -e QUERY_DB_PASSWORD=db-secret "$image" >/dev/null
+  -e QUERY_DB_HOST=db -e QUERY_DB_USER=postgres -e QUERY_DB_PASSWORD=db-secret/50%@# "$image" >/dev/null
 docker run --rm -i --network "$name" python:3-alpine python - <<'EOF' || { docker logs "$name-tuning" 2>&1 | tail -n 20; exit 1; }
 import hashlib, json, random, sys, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor

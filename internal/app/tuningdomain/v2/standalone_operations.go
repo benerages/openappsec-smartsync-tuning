@@ -133,8 +133,8 @@ func (sa *StandAlone) GetTuningEventsReview(ctx context.Context, tenantID, asset
 		return nil, errors.Wrap(err, "failed to get asset data from repository")
 	}
 
-	decisions, err = sa.s3.GetDecisions(ctx, tenantID, assetID)
-	if err != nil && errors.IsClass(err, errors.ClassNotFound) {
+	decisions, err = sa.s3.GetDecisions(ctx, tenantID, assetID) // no decisions yet is no error
+	if err != nil {
 		return nil, errors.Wrap(err, "failed to get decisions data from s3 repository")
 	}
 	mergedData := mergeTuneEvents(decisions, events)
