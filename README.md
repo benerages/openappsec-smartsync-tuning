@@ -2,7 +2,7 @@
 
 ## This fork
 
-`docker build -f build/package/Dockerfile -t openappsec-smartsync-tuning .` builds the image (x64). `ghcr.io/benerages/openappsec-smartsync-tuning` has the finished one; it replaces `ghcr.io/openappsec/smartsync-tuning` without other changes.
+`docker build -f build/package/Dockerfile -t openappsec-smartsync-tuning .` builds the image. `ghcr.io/benerages/openappsec-smartsync-tuning` has the finished one, for x64; it replaces `ghcr.io/openappsec/smartsync-tuning` without other changes.
 
 Changes to upstream:
 
@@ -11,7 +11,7 @@ Changes to upstream:
 - Built with current versions of Go and Alpine, and with updated libraries. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
 - `.github/`: unit tests, a test with the other services, and the image.
 
-Known and not changed: the learning level stays at "Graduate" with local management, because the service cannot read the local policy. This only concerns the display. For the same reason upstream's tests of `internal/pkg/policy` fail; those of `internal/app/tuningdomain/v1` do not compile. The workflow runs the others.
+Known and not changed: the learning level stays at "Graduate" with local management, because the service cannot read the local policy. This only concerns the display. Upstream's only tests, those of `internal/pkg/policy`, fail for the same reason, and the unused package `internal/app/tuningdomain/v1` does not compile. The workflow runs the tests of this fork.
 
 ---
 
@@ -30,7 +30,7 @@ open-appsec smartsync-tuning service is in charge of correlating data from multi
 
 ### Prequisites
 
-In order to build the service process - golang 1.19 must be deployed on build machine.
+In order to build the service process - golang 1.26 or newer must be deployed on build machine.
 Instructions how to install golang can be found here: https://go.dev/doc/install
 
 (The above is not needed when building the service as a container)

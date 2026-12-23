@@ -48,7 +48,8 @@ from datetime import datetime, timedelta, timezone
 
 TUNING = "http://tuning/api/"
 ASSET = TUNING + "v2/assets/Any/"
-FILE = STORAGE + "T/Any/tuning/decisions.data"
+TENANT = "local"  # what the service takes when a log has no tenant
+FILE = STORAGE + TENANT + "/Any/tuning/decisions.data"
 
 def event(number, ago=timedelta(minutes=5), name="Web Request", severity="High", **data):
     when = (datetime.now(timezone.utc) - ago).strftime("%Y-%m-%dT%H:%M:%S.000")
@@ -63,6 +64,8 @@ logs = [event(i, httpSourceId=f"10.0.0.{i % 4}", httpUriPath=f"/p{i % 3}", match
         for i in range(12)]
 logs += [event(100 + i, httpSourceId=f"10.1.0.{i}", httpUriPath=f"/v{i}", matchedParameter=f"field{i}", matchedSample="same value")
          for i in range(12)]
+logs += [event(50 + i, httpSourceId=f"10.2.0.{i % 4}", httpUriPath=f"/e{i % 3}", matchedParameter="earlier", matchedSample=f"it's {i}")
+         for i in range(12)]
 # without telemetry of some days there are no suggestions
 logs += [event(200 + day, timedelta(days=day), "WAAP telemetry", "Info", reservedNgenA=3000000, reservedNgenI=14, reservedNgenJ=0)
          for day in range(1, 13)]
@@ -71,27 +74,31 @@ for log in logs[1:]:
     assert call("POST", TUNING + "v1/agents/events", log, None)[0] == 200
 # decided with an earlier version, and stored in lowercase letters
 old = {"id": "old", "decision": "benign", "eventType": "parametername", "eventTitle": "earlier"}
-assert call("PUT", FILE, {"decisions": [old]})[0] == 200
+assert call("PUT", FILE, {"decisions": [old]}, TENANT)[0] == 200
 
 def suggestions():
-    call("POST", TUNING + "v2/process-table", [{"MgmtID": "*", "IntelligenceID": "*"}], None)
+    status, body = call("POST", TUNING + "v2/process-table", [{"MgmtID": "*", "IntelligenceID": "*"}], None)
+    assert status == 200, (status, body)
     time.sleep(3)
     status, body = call("GET", ASSET + "tuning", None, None)
+    assert status in (200, 404), (status, body)
     events = json.loads(body).get("tuningEvents") if status == 200 else None
-    return events if events and any(e["eventTitle"] == "comment" for e in events) else None
+    # this one is never decided, so it is always there
+    return events if events and any(e["eventTitle"] == "same value" for e in events) else None
 
 found = wait("suggestions", suggestions)
 types = {e["eventTitle"]: e["eventType"] for e in found}
 print("suggestions:", types)
 decided = next(e for e in found if e["eventTitle"] == "comment")
-status, body = call("POST", ASSET + "tuning", [{**decided, "decision": "malicious"}])
+status, body = call("POST", ASSET + "tuning", [{**decided, "decision": "malicious"}], TENANT)
 assert status == 200, (status, body)
-stored = {e["eventTitle"]: (e["eventType"], e["decision"]) for e in json.loads(call("GET", FILE)[1])["decisions"]}
+stored = {e["eventTitle"]: (e["eventType"], e["decision"]) for e in json.loads(call("GET", FILE, tenant=TENANT)[1])["decisions"]}
 print("for the agent:", stored)
-assert types["comment"] == "parameterName" and types.get("same value", "parameterValue") == "parameterValue"
+assert types["comment"] == "parameterName" and types["same value"] == "parameterValue"
+assert "earlier" not in types, "a parameter that was decided with an earlier version is suggested again"
 assert stored["comment"] == ("parameterName", "malicious")
-assert stored["earlier"][1] == "benign"
-again = suggestions() or []
+assert stored["earlier"] == ("parameterName", "benign")
+again = wait("suggestions after the decision", suggestions)
 assert all(e["eventTitle"] != "comment" for e in again), "the decided parameter is suggested again"
 print("as expected")
 EOF
