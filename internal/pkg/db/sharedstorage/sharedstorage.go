@@ -1,3 +1,5 @@
+// Changed in the fork of benerages, see README.md
+
 package sharedstorage
 
 import (
@@ -110,11 +112,21 @@ func (a *Adapter) ReportAsset(
 		tenant = "tenant"
 	}
 	req.Header.Add("X-Tenant-Id", tenant)
-	_, err = a.client.Do(req)
+	res, err := a.client.Do(req.WithContext(ctx))
+	if err != nil {
+		return errors.Wrap(err, "failed to send request")
+	}
+	defer closeBody(res)
+	if res.StatusCode != http.StatusOK {
+		return errors.Errorf("storing the data of asset %v returned status: %v", asset, res.Status)
+	}
+	return nil
+}
 
-	log.WithContext(ctx).Debugf("request return err: %v", err)
-
-	return err
+// closeBody reads what is left, so that the connection is used again
+func closeBody(res *http.Response) {
+	_, _ = io.Copy(io.Discard, res.Body)
+	_ = res.Body.Close()
 }
 
 func updateAttributes(attr models.Attributes, reportedType models.ReportedAssetType,
@@ -290,6 +302,7 @@ func (a *Adapter) getFile(tenantID string, filepath string) (models.Attributes, 
 	if err != nil {
 		return models.Attributes{}, errors.Wrapf(err, "failed to send request")
 	}
+	defer closeBody(res)
 	if res.StatusCode != http.StatusOK {
 		err := errors.Errorf("request for file: %v returned status: %v",
 			filepath, res.Status)
@@ -383,10 +396,10 @@ func (a *Adapter) GetAllAssetsData(ctx context.Context, tenantID string) ([]mode
 	if err != nil {
 		return []models.Attributes{}, errors.Wrapf(err, "failed to send request")
 	}
+	defer closeBody(res)
 	if res.StatusCode != http.StatusOK {
 		return []models.Attributes{}, errors.Errorf("files not found").SetClass(errors.ClassNotFound)
 	}
-	defer res.Body.Close()
 	body, err := ioutil.ReadAll(res.Body)
 	if err != nil {
 		return []models.Attributes{}, errors.Wrap(err, "failed to read response body")
@@ -457,9 +470,10 @@ func (a *Adapter) deleteFile(ctx context.Context, tenantID string, filepath stri
 	if err != nil {
 		return errors.Wrapf(err, "failed to send request")
 	}
+	defer closeBody(res)
 	log.WithContext(ctx).Infof("delete file %v returned: %v", filepath, res.Status)
 	if res.StatusCode != http.StatusOK {
-		return errors.Errorf("file: %v not found").SetClass(errors.ClassNotFound)
+		return errors.Errorf("file: %v not found", filepath).SetClass(errors.ClassNotFound)
 	}
 	return nil
 }

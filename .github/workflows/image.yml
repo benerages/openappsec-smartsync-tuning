@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash  # with pipefail, which the default does not have
+
 jobs:
   image:
     runs-on: ubuntu-latest  # x64; upstream has no images for ARM
@@ -27,7 +31,7 @@ jobs:
       - name: Unit tests
         run: |
           docker build -f build/package/Dockerfile --target build -t build .
-          docker run --rm build go test -vet=off ./models/... ./internal/pkg/query/... ./internal/app/tuningdomain/v2/...
+          docker run --rm build go test -vet=off ./models/... ./internal/pkg/query/... ./internal/pkg/db/... ./internal/app/tuningdomain/v2/...
       - name: No known vulnerabilities in the code that is used
         # GO-2026-4316 only affects RedirectSlashes of chi 4, which is not used
         run: |

@@ -4,10 +4,10 @@ package query
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"runtime"
 	"strings"
 	"sync"
@@ -16,7 +16,6 @@ import (
 	"openappsec.io/smartsync-tuning/models"
 
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/api/iterator"
 	"openappsec.io/errors"
 	"openappsec.io/log"
 )
@@ -30,8 +29,14 @@ const (
 	confKeyQueryDBUser                   = confKeyQueryDB + ".user"
 	confKeyQueryDBSSLMode                = confKeyQueryDB + ".sslmode"
 	confKeyQueryDBPass                   = confKeyQueryDB + ".password"
+	confKeyQueryTenant                   = confKeyQuery + ".tenant"
 
-	maxRetries = 3
+	// The logs have no tenant. Agents that are managed locally, and openappsec-ui, store under this one.
+	defaultTenant = "d62213d2-7dda-4b14-9003-b0a407809f91"
+
+	maxConnections = 10 // PostgreSQL allows 100 for all its clients
+	maxIdleTime    = 5 * time.Minute
+	maxRepairs     = 4 // database, table and partition can be missing, and something else can get in between
 )
 
 // Field names for smartview queries
@@ -64,9 +69,8 @@ type GenQueries interface {
 	GetNumOfRequests(tenantID string) string
 	GenerateLogQuery(data models.TuneEvent, assetName string) string
 	Insert(message *models.AgentMessage) (string, []driver.Value, error)
-	CreateTable(id string) (string, error)
-	CreateDatabase() string
-	CreateTablePartition(id string, eventTime string) (string, error)
+	CreateMissing(err error, message *models.AgentMessage) (stmt string, isDatabase bool, createErr error)
+	AlreadyExists(err error) bool
 	ParseError(err error) errors.Class
 	ScanArray(value driver.Value, arr any) error
 }
@@ -74,10 +78,10 @@ type GenQueries interface {
 // Adapter for querying datatube in bigquery
 type Adapter struct {
 	config      Configuration
-	driver      driver.Driver
+	db          *sql.DB
+	rootDB      *sql.DB // without the database of the logs, to create that
 	genQuery    GenQueries
-	dbName      string
-	rootConn    string
+	tenant      string
 	projectID   string
 	datasetID   string
 	elpisTenant string
@@ -121,13 +125,37 @@ func NewAdapter(ctx context.Context, c Configuration, g GenQueries, driver drive
 		return nil, err
 	}
 
-	dbName := fmt.Sprintf("postgres://%s:%s@%s:%v/i2datatubeschemasecurityeventlogsv03?sslmode=%s",
-		dbUser, pass, dbHost, dbPort, sslMode)
+	server := fmt.Sprintf("postgres://%s:%s@%s:%v/", dbUser, pass, dbHost, dbPort)
+	const dbName = "i2datatubeschemasecurityeventlogsv03"
+	log.WithContext(ctx).Infof("db name: %s on %s:%s", dbName, dbHost, dbPort)
 
-	log.WithContext(ctx).Infof("db name: %s", dbName)
+	tenant := defaultTenant
+	if configured, err := c.GetString(confKeyQueryTenant); err == nil && configured != "" {
+		tenant = configured
+	}
 
-	a := &Adapter{config: c, tenantsLock: &sync.Mutex{}, genQuery: g, driver: driver, dbName: dbName}
-	return a, nil
+	return &Adapter{
+		config: c, tenantsLock: &sync.Mutex{}, genQuery: g, tenant: tenant,
+		db:     openPool(driver, server+dbName+"?sslmode="+sslMode),
+		rootDB: openPool(driver, server+"?sslmode="+sslMode),
+	}, nil
+}
+
+// connector opens connections for a pool
+type connector struct {
+	driver driver.Driver
+	dsn    string
+}
+
+func (c connector) Connect(context.Context) (driver.Conn, error) { return c.driver.Open(c.dsn) }
+func (c connector) Driver() driver.Driver                        { return c.driver }
+
+func openPool(d driver.Driver, dsn string) *sql.DB {
+	db := sql.OpenDB(connector{driver: d, dsn: dsn})
+	db.SetMaxOpenConns(maxConnections)
+	db.SetMaxIdleConns(maxConnections)
+	db.SetConnMaxIdleTime(maxIdleTime)
+	return db
 }
 
 // SetTenantsList set tenants list to query - if first entry is All queries all tenants in dataset
@@ -188,7 +216,7 @@ func convertGroupedDataToElapsedTimeStatsData(columns []string, rawData []driver
 
 // GeneralLogQuery sends a query on all tables in a dataset looking for general data
 func (qa *Adapter) GeneralLogQuery(ctx context.Context, tenantID string) (models.QueryResponse, error) {
-	errChan := make(chan error)
+	errChan := make(chan error, 3) // the queries end even if nobody waits for them any more
 	genStatsCh := make(chan models.QueryResponse, 1)
 	elapsedTimesCh := make(chan models.QueryResponse, 1)
 	totalRequestsCh := make(chan models.QueryResponse, 1)
@@ -316,38 +344,14 @@ func mergeResponse(orig, new models.QueryResponse) models.QueryResponse {
 func (qa *Adapter) GetNumOfRequests(ctx context.Context, tenantID string) (int64, error) {
 	queryStr := qa.genQuery.GetNumOfRequests(tenantID)
 
-	conn, err := qa.driver.Open(qa.dbName)
-	if err != nil {
-		return 0, errors.Wrap(err, "failed to open connection to SQL server")
-	}
-
-	query, err := conn.Prepare(queryStr)
-	if err != nil {
-		return 0, errors.Wrap(err, "failed to prepare a SQL statement")
-	}
-
-	qctx, ok := query.(driver.StmtQueryContext)
-	if !ok {
-		return 0, errors.New("driver not implementing driver.QueryerContext interface")
-	}
-
-	r, err := qctx.QueryContext(ctx, nil)
+	_, rows, err := qa.runQuery(ctx, queryStr)
 	if err != nil {
 		return 0, errors.Wrap(err, "failed to query")
 	}
-	row := make([]driver.Value, 1)
-	err = r.Next(row)
-	if err == iterator.Done {
-		return 0, errors.Errorf("no data found for dataset %v", tenantID).SetClass(errors.ClassNotFound)
-	} else if err != nil {
-		return 0, errors.Wrap(err, "failed to read query response")
-	}
-
-	if row[0] == nil {
+	if len(rows) == 0 || rows[0][0] == nil {
 		return 0, errors.Errorf("no data found for dataset %v", tenantID).SetClass(errors.ClassNotFound)
 	}
-
-	return row[0].(int64), nil
+	return rows[0][0].(int64), nil
 }
 
 // TuneLogQuery sends a query on all tables in a dataset looking for tuning data
@@ -460,20 +464,9 @@ func unionAttackTypes(types []string) []string {
 	return attackTypes
 }
 
-func (qa *Adapter) runQuery(
-	ctx context.Context, q string) (driver.Rows, error) {
+// runQuery returns the names of the columns and all rows
+func (qa *Adapter) runQuery(ctx context.Context, q string) ([]string, [][]driver.Value, error) {
 	log.WithContext(ctx).Infof("run query: %v", q)
-
-	conn, err := qa.driver.Open(qa.dbName)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to open connection to SQL server")
-	}
-
-	query, err := conn.Prepare(q)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to prepare a SQL statement")
-	}
-	start := time.Now()
 
 	warningThreshold, err := qa.config.GetDuration(confKeyQueryDurationWarningThreshold)
 	if err != nil {
@@ -484,41 +477,45 @@ func (qa *Adapter) runQuery(
 		)
 	}
 
-	qctx, ok := query.(driver.StmtQueryContext)
-	if !ok {
-		return nil, errors.New("driver not implementing driver.QueryerContext interface")
-	}
-
-	rows, err := qctx.QueryContext(ctx, nil)
-
+	start := time.Now()
+	rows, err := qa.db.QueryContext(ctx, q)
 	if err != nil {
 		log.WithContext(ctx).Warnf("got error reading query: %v", err)
-		if qa.genQuery.ParseError(err) == errors.ClassForbidden {
-			for i := 0; i < maxRetries; i++ {
-				time.Sleep(time.Second * time.Duration(i+1))
-				log.WithContext(ctx).Infof("retry query")
-				rows, err = qctx.QueryContext(ctx, nil)
-				if err == nil {
-					break
-				}
-			}
+		if qa.genQuery.ParseError(err) == errors.ClassNotFound {
+			return nil, nil, errors.Wrapf(err, "not found").SetClass(errors.ClassNotFound)
 		}
-		if err != nil {
-			if qa.genQuery.ParseError(err) == errors.ClassNotFound {
-				return nil, errors.Wrapf(err, "not found").SetClass(errors.ClassNotFound)
-			}
-			return nil, errors.Wrapf(err, "failed to read query job: %v", q)
+		return nil, nil, errors.Wrapf(err, "failed to read query job: %v", q)
+	}
+	defer rows.Close()
+
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, nil, errors.Wrap(err, "failed to get the columns of the response")
+	}
+	var result [][]driver.Value
+	for rows.Next() {
+		values := make([]interface{}, len(columns)) // Scan takes NULL only for interface{}, not for driver.Value
+		targets := make([]interface{}, len(columns))
+		for i := range values {
+			targets[i] = &values[i]
 		}
+		if err := rows.Scan(targets...); err != nil {
+			return nil, nil, errors.Wrap(err, "failed to read a row of the response")
+		}
+		row := make([]driver.Value, len(columns))
+		for i, value := range values {
+			row[i] = value
+		}
+		result = append(result, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, errors.Wrap(err, "failed to fetch row in query response")
 	}
 
-	end := time.Now()
-	elapsed := end.Sub(start)
-
-	if elapsed > warningThreshold {
+	if elapsed := time.Since(start); elapsed > warningThreshold {
 		log.WithContext(ctx).Warnf("query %v took %v (over the %v threshold)", q, elapsed, warningThreshold)
 	}
-
-	return rows, nil
+	return columns, result, nil
 }
 
 // GetTuningLogs return the logs based on the tuning event
@@ -530,31 +527,23 @@ func (qa *Adapter) GetTuningLogs(ctx context.Context, asset string, event models
 
 func (qa *Adapter) queryLogsRaw(ctx context.Context, q string) (models.Logs, error) {
 	result := models.Logs{}
-	rowIt, err := qa.runQuery(ctx, q)
+	columns, rows, err := qa.runQuery(ctx, q)
 	if err != nil {
 		return result, err
 	}
-
-	columns := rowIt.Columns()
-	row := make([]driver.Value, len(columns))
-	err = rowIt.Next(row)
-	if err == io.EOF {
+	if len(rows) == 0 {
 		log.WithContext(ctx).Infof("got empty response for query: %v", q)
 		return result, nil
 	}
 
 	result.ColumnNames = columns
 	result.Rows = [][]string{}
-	for err == nil {
+	for _, row := range rows {
 		rowStr := make([]string, len(columns))
 		for i := range row {
 			rowStr[i] = fmt.Sprint(row[i])
 		}
 		result.Rows = append(result.Rows, rowStr)
-		err = rowIt.Next(row)
-	}
-	if err != io.EOF {
-		return models.Logs{}, errors.Wrapf(err, "failed while handling response on row: %v", row)
 	}
 	return result, nil
 }
@@ -563,15 +552,11 @@ func (qa *Adapter) queryLogs(
 	ctx context.Context, q string, orderedColumns []string, conv converter) (models.QueryResponse, error) {
 
 	result := models.QueryResponse{}
-	rowIt, err := qa.runQuery(ctx, q)
+	columns, rows, err := qa.runQuery(ctx, q)
 	if err != nil {
 		return result, err
 	}
-
-	columns := rowIt.Columns()
-	row := make([]driver.Value, len(columns))
-	err = rowIt.Next(row)
-	if err == io.EOF {
+	if len(rows) == 0 {
 		log.WithContext(ctx).Infof("got empty response for query: %v", q)
 		return result, nil
 	}
@@ -594,10 +579,10 @@ func (qa *Adapter) queryLogs(
 		}
 	}
 
-	for {
+	for _, row := range rows {
 		tenant := fmt.Sprint(row[indices[0]])
 		if len(tenant) == 0 {
-			tenant = "local"
+			tenant = qa.tenant
 		}
 		var groupedByColumn string
 		if len(indices) > 2 {
@@ -626,12 +611,6 @@ func (qa *Adapter) queryLogs(
 			result[tenant][groupedByColumn] = models.GroupedResponse{}
 		}
 		result[tenant][groupedByColumn] = append(result[tenant][groupedByColumn], groupedData)
-		err = rowIt.Next(row)
-		if err == io.EOF {
-			break
-		} else if err != nil {
-			return models.QueryResponse{}, errors.Wrapf(err, "failed to fetch row in query response")
-		}
 	}
 	return result, nil
 }
@@ -737,146 +716,47 @@ func (qa *Adapter) ExceptionsLogQuery(ctx context.Context, tenantID string) (mod
 		convertGroupedDataToExceptionData)
 }
 
-// InsertLog insert log to log repository
+// InsertLog insert log to log repository. What is missing is created first: the partition of the day, the table, the database.
 func (qa *Adapter) InsertLog(ctx context.Context, message *models.AgentMessage) error {
-	stmtStr, args, err := qa.genQuery.Insert(message)
+	insert, args, err := qa.genQuery.Insert(message)
 	if err != nil {
 		return errors.Wrap(err, "failed to generate insert statement")
 	}
-	log.WithContext(ctx).Infof("insert statement: %v, db name: %s", stmtStr, qa.dbName)
-	conn, err := qa.driver.Open(qa.dbName)
-	if err != nil {
-		errCreateDB := qa.createDB(ctx)
-		if errCreateDB != nil {
-			log.WithContext(ctx).Warnf("failed to create db, err: %v", errCreateDB)
-			return errors.Wrap(err, "failed to open connection to DB")
+	values := make([]interface{}, len(args))
+	for i, arg := range args {
+		values[i] = arg
+	}
+	log.WithContext(ctx).Debugf("insert statement: %v", insert)
+	for repairs := 0; ; repairs++ {
+		_, err = qa.db.ExecContext(ctx, insert, values...)
+		if err == nil {
+			return nil
 		}
-		conn, err = qa.driver.Open(qa.dbName)
-		if err != nil {
-			return errors.Wrap(err, "failed to open connection to DB")
+		if repairs == maxRepairs {
+			return errors.Wrap(err, "failed to insert log")
+		}
+		log.WithContext(ctx).Infof("encounter error: %v on insertion attempt", err)
+		if createErr := qa.createMissing(ctx, err, message); createErr != nil {
+			return errors.Wrapf(createErr, "failed to insert log: %v", err)
 		}
 	}
-	affected, err := executeStmt(ctx, conn, stmtStr, args)
-	if err != nil {
-		log.WithContext(ctx).Infof("encounter error: %v on first insertion attempt", err)
-		err = qa.createTablePartition(ctx, conn, message)
-		if err != nil {
-			return errors.Wrap(err, "failed to create table")
-		}
-		affected, err = executeStmt(ctx, conn, stmtStr, args)
-		if err != nil {
-			return errors.Wrap(err, "failed to insert log after table creation")
-		}
-		if affected == 0 {
-			return errors.Errorf("failed to insert log: %v", message)
-		}
-	}
-	return nil
 }
 
-func executeStmt(ctx context.Context, conn driver.Conn, stmtStr string, args []driver.Value) (int64, error) {
-	stmt, err := conn.Prepare(stmtStr)
-	if err != nil {
-		return 0, errors.Wrapf(err, "failed to prepare stmt: %v", stmtStr)
-	}
-	var res driver.Result
-	if stmtCtx, ok := stmt.(driver.StmtExecContext); ok {
-		namedArgs := make([]driver.NamedValue, len(args))
-		for i, arg := range args {
-			namedArgs[i] = driver.NamedValue{Value: arg}
-		}
-		res, err = stmtCtx.ExecContext(ctx, namedArgs)
-	} else {
-		res, err = stmt.Exec(args)
-	}
-	log.WithContext(ctx).Infof("execute: %v, result: %+v, err: %+v", stmtStr, res, err)
-	if err != nil {
-		return 0, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	return affected, nil
-}
-
-func (qa *Adapter) createTablePartition(ctx context.Context, conn driver.Conn, message *models.AgentMessage) error {
-	createStmt, err := qa.genQuery.CreateTablePartition(message.TenantID, message.Log.EventTime)
-	if err != nil {
-		return errors.Wrap(err, "failed to generate statement")
-	}
-	_, err = executeStmt(ctx, conn, createStmt, nil)
-	if err != nil {
-		log.WithContext(ctx).Infof("failed to create table partition, err: %v", err)
-		if qa.genQuery.ParseError(err) == errors.ClassNotFound {
-			err = qa.createTable(ctx, conn, message)
-			if err != nil {
-				return errors.Wrap(err, "failed to create table")
-			}
-			_, err = executeStmt(ctx, conn, createStmt, nil)
-		} else {
-			err = errors.Wrapf(err, "failed to create table partition")
-		}
-	}
-	return err
-}
-
-func (qa *Adapter) createTable(ctx context.Context, conn driver.Conn, message *models.AgentMessage) error {
-	createStmt, err := qa.genQuery.CreateTable(message.TenantID)
+// createMissing creates what a statement did not find. It is no error if another log was faster.
+func (qa *Adapter) createMissing(ctx context.Context, cause error, message *models.AgentMessage) error {
+	stmt, isDatabase, err := qa.genQuery.CreateMissing(cause, message)
 	if err != nil {
 		return err
 	}
-	_, err = executeStmt(ctx, conn, createStmt, nil)
-	if err != nil {
-		log.WithContext(ctx).Infof("failed to create table, err: %v", err)
-		if qa.genQuery.ParseError(err) == errors.ClassNotFound {
-			err = qa.createDB(ctx)
-			if err != nil {
-				return errors.Wrap(err, "failed to create database")
-			}
-			_, err = executeStmt(ctx, conn, createStmt, nil)
-		} else {
-			err = errors.Wrapf(err, "failed to create table")
-		}
-	}
-	return err
-}
-
-func (qa *Adapter) createDB(ctx context.Context) error {
-	stmt := qa.genQuery.CreateDatabase()
-
-	dbHost, err := qa.config.GetString(confKeyQueryDBHost)
-	if err != nil {
-		return err
-	}
-
-	dbPort, err := qa.config.GetString(confKeyQueryDBPort)
-	if err != nil {
-		return err
-	}
-
-	dbUser, err := qa.config.GetString(confKeyQueryDBUser)
-	if err != nil {
-		return err
-	}
-
-	pass, err := qa.config.GetString(confKeyQueryDBPass)
-	if err != nil {
-		return err
-	}
-
-	sslMode, err := qa.config.GetString(confKeyQueryDBSSLMode)
-	if err != nil {
-		return err
-	}
-
-	rootConn := fmt.Sprintf("postgres://%s:%s@%s:%v/?sslmode=%s", dbUser, pass, dbHost, dbPort, sslMode)
-
-	conn, err := qa.driver.Open(rootConn)
-	if err != nil {
-		return errors.Wrap(err, "failed to open connection as root user")
+	db := qa.db
+	if isDatabase {
+		db = qa.rootDB
 	}
 	log.WithContext(ctx).Infof("run stmt: %v", stmt)
-	_, err = executeStmt(ctx, conn, stmt, nil)
-	return err
+	_, err = db.ExecContext(ctx, stmt)
+	if err != nil && !qa.genQuery.AlreadyExists(err) {
+		// the partition cannot be created before the table: the next attempt finds that out
+		return errors.Wrapf(err, "failed to run: %v", stmt)
+	}
+	return nil
 }

@@ -1,11 +1,15 @@
+// Changed in the fork of benerages, see README.md
+
 package rest
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"path"
+	"strings"
 
 	"openappsec.io/errors/errorloader"
 	"openappsec.io/httputils/responses"
@@ -45,11 +49,33 @@ func AddConfigurationHandler(conf Configuration) http.Handler {
 	})
 }
 
+// withoutSecrets replaces the values of passwords: these requests need no sign-in
+func withoutSecrets(key string, value interface{}) interface{} {
+	switch typed := value.(type) {
+	case map[string]interface{}:
+		result := make(map[string]interface{}, len(typed))
+		for name, inner := range typed {
+			result[name] = withoutSecrets(name, inner)
+		}
+		return result
+	case map[interface{}]interface{}:
+		result := make(map[string]interface{}, len(typed))
+		for name, inner := range typed {
+			result[fmt.Sprint(name)] = withoutSecrets(fmt.Sprint(name), inner)
+		}
+		return result
+	}
+	if strings.Contains(strings.ToLower(key), "password") {
+		return "***"
+	}
+	return value
+}
+
 // RetrieveEntireConfigurationHandler gets a configuration service and returns an HTTP handler for'set configuration' REST requests
 func RetrieveEntireConfigurationHandler(conf Configuration) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		conf, err := json.Marshal(conf.GetAll())
+		conf, err := json.Marshal(withoutSecrets("", conf.GetAll()))
 		if err != nil {
 			log.WithContext(ctx).Errorln("Failed to marshal:", err)
 			errorResponse := errorloader.NewErrorResponse("", err.Error())
@@ -73,7 +99,7 @@ func RetrieveConfigurationHandler(conf Configuration) http.Handler {
 			return
 		}
 
-		conf, err := json.Marshal(conf.Get(key))
+		conf, err := json.Marshal(withoutSecrets(key, conf.Get(key)))
 		if err != nil {
 			log.WithContext(ctx).Errorln("Failed to marshal:", err)
 			errorResponse := errorloader.NewErrorResponse("", "Requested configuration key is not set")

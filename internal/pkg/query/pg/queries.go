@@ -1,8 +1,11 @@
+// Changed in the fork of benerages, see README.md
+
 package pg
 
 import (
 	"database/sql/driver"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io/ioutil"
 	"reflect"
@@ -216,9 +219,7 @@ func (qg *QueriesGen) GetTuneParameterQuery(parameter string, minCount int, tena
 		"and " + fieldNameLogID + " IS NOT NULL " +
 		"and eventname='Web Request' and (practicesubtype='Web Application' or practicesubtype='Web API') and (" +
 		fieldNameSeverity + "='Critical' or " + fieldNameSeverity + "='High') "
-	if parameter == fieldNameParamName {
-		whereClause += "and " + fieldNameParamName + "!='' "
-	}
+	whereClause += "and " + parameter + "!='' " // neither empty nor missing
 
 	selectClause := "SELECT '' as tenant_id, A." +
 		models.FieldNameAssetID + "," + "max(" + fieldNameAssetName + ") as " + models.FieldNameAssetName + ", " +
@@ -262,7 +263,7 @@ func (qg *QueriesGen) GetTuneURLQueryFormat(minCount int, tenantID string) strin
 	whereClause := "eventtime::timestamp > CURRENT_TIMESTAMP - INTERVAL '7 days' " +
 		"and eventname='Web Request' and (practicesubtype='Web Application' or practicesubtype='Web API') and (" +
 		fieldNameSeverity + "='Critical' or " + fieldNameSeverity + "='High') " +
-		"and " + fieldNameLocation + "='body' "
+		"and " + fieldNameLocation + "='body' and " + fieldNameURL + "!='' "
 
 	selectClause := "SELECT '' as tenant_id, A." + models.FieldNameAssetID + "," +
 		"max(" + fieldNameAssetName + ") as " + models.FieldNameAssetName + "," +
@@ -310,11 +311,11 @@ func (qg *QueriesGen) GetExceptionsQuery(tenantID string) string {
 			assetid,
 			MAX(eventtime) AS lastHitEvent,
 			COUNT(exceptionId) AS hitCountPerAsset,
-			SUM(COUNT(exceptionId))
+			(SUM(COUNT(exceptionId))
 				OVER (
 					PARTITION BY exceptionId
 					ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-				) AS hitCountPerException
+				))::bigint AS hitCountPerException
 		FROM ` + table + `,
 			UNNEST(exceptionIdList) exceptionId
 		WHERE
@@ -480,13 +481,14 @@ func (qg *QueriesGen) GenerateLogQuery(data models.TuneEvent, assetName string) 
 		selectClause += fmt.Sprintf(", %v as \"%v\"", field, displayName)
 	}
 	query := selectClause + " from " + qg.genTableName("") + " where "
-	queryCondition := []string{fmt.Sprintf("%v='%v'", fieldNameSeverity, strings.Title(data.Severity))}
+	// the title can contain any character
+	queryCondition := []string{fmt.Sprintf("%v=%v", fieldNameSeverity, pq.QuoteLiteral(strings.Title(data.Severity)))}
 	if assetName != "" {
-		queryCondition = append(queryCondition, fmt.Sprintf("%v='%v'", models.FieldNameAssetID, assetName))
+		queryCondition = append(queryCondition, fmt.Sprintf("%v=%v", models.FieldNameAssetID, pq.QuoteLiteral(assetName)))
 	}
 	queryCondition = append(queryCondition, "eventtime::timestamp >= CURRENT_TIMESTAMP - interval '7 days'")
-	queryCondition = append(queryCondition, fmt.Sprintf("%v='%v'", queryFieldsMap[strings.ToLower(data.EventType)],
-		data.EventTitle))
+	queryCondition = append(queryCondition, fmt.Sprintf("%v=%v", queryFieldsMap[strings.ToLower(data.EventType)],
+		pq.QuoteLiteral(data.EventTitle)))
 	return query + strings.Join(queryCondition, " and ")
 }
 
@@ -572,4 +574,50 @@ func (qg *QueriesGen) ParseError(err error) errors.Class {
 		}
 	}
 	return errors.ClassUnknown
+}
+
+// Error codes of PostgreSQL
+const (
+	codeNoDatabase        = "3D000"
+	codeNoTable           = "42P01"
+	codeNoPartition       = "23514"
+	codeDuplicateDatabase = "42P04"
+	codeDuplicateTable    = "42P07"
+	codeUniqueViolation   = "23505" // in the catalog, when two connections create the same at the same time
+)
+
+func errorCode(err error) string {
+	var pqErr *pq.Error
+	if stderrors.As(err, &pqErr) {
+		return string(pqErr.Code)
+	}
+	return ""
+}
+
+// CreateMissing returns the statement that creates what was missing according to the error of an insert.
+// A database cannot be created in a connection to itself.
+func (qg *QueriesGen) CreateMissing(err error, message *models.AgentMessage) (string, bool, error) {
+	switch errorCode(err) {
+	case codeNoDatabase:
+		return qg.CreateDatabase(), true, nil
+	case codeNoTable:
+		stmt, createErr := qg.CreateTable(message.TenantID)
+		return stmt, false, createErr
+	case codeNoPartition:
+		if message.Log == nil {
+			return "", false, errors.New("the message has no log")
+		}
+		stmt, createErr := qg.CreateTablePartition(message.TenantID, message.Log.EventTime)
+		return stmt, false, createErr
+	}
+	return "", false, errors.New("nothing is missing")
+}
+
+// AlreadyExists returns whether a statement of CreateMissing failed because another connection was faster
+func (qg *QueriesGen) AlreadyExists(err error) bool {
+	switch errorCode(err) {
+	case codeDuplicateDatabase, codeDuplicateTable, codeUniqueViolation:
+		return true
+	}
+	return false
 }

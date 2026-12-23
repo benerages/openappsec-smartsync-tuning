@@ -20,7 +20,6 @@ require (
 	github.com/lib/pq v1.10.7
 	github.com/spf13/viper v1.14.0 // indirect
 	golang.org/x/sync v0.25.0
-	google.golang.org/api v0.102.0
 	k8s.io/apimachinery v0.17.16
 	k8s.io/client-go v0.17.16
 	openappsec.io/configuration v0.8.1

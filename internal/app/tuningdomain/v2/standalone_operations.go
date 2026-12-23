@@ -1,3 +1,5 @@
+// Changed in the fork of benerages, see README.md
+
 package tuning
 
 import (
@@ -176,133 +178,102 @@ func copyTuneEvent(event models.TuneEvent) models.TuneEvent {
 	return copyEvent
 }
 
-// PostTuningEvents creates a parameter and attach to an asset
+// takeSame removes the events for the same type and title from the list, and returns them as well
+func takeSame(events []models.TuneEvent, wanted models.TuneEvent) (taken, rest []models.TuneEvent) {
+	rest = make([]models.TuneEvent, 0, len(events))
+	for _, event := range events {
+		if event.EventType == wanted.EventType && event.EventTitle == wanted.EventTitle {
+			taken = append(taken, event)
+		} else {
+			rest = append(rest, event)
+		}
+	}
+	return taken, rest
+}
+
+// completeEvent takes the type and title from the known event with the same ID, if there is one
+func completeEvent(event models.TuneEvent, lists ...[]models.TuneEvent) models.TuneEvent {
+	if event.ID == "" {
+		return event
+	}
+	for _, list := range lists {
+		for _, known := range list {
+			if known.ID == event.ID {
+				event.EventType, event.EventTitle = known.EventType, known.EventTitle
+				return event
+			}
+		}
+	}
+	return event
+}
+
+// PostTuningEvents decides about suggestions, changes decisions, and with DecisionUnknown takes them back.
+// A decision is for a type and title. There can be several suggestions for these, one for each severity.
 func (sa *StandAlone) PostTuningEvents(ctx context.Context, tenantID, assetID, _ string,
 	tuningEvents []models.TuneEvent) error {
 	ctx = ctxutils.Insert(ctx, ctxutils.ContextKeyTenantID, tenantID)
 	assetID = strings.TrimSuffix(assetID, "/")
-	newDecisions := make([]models.TuneEvent, 0)
 
-	// find decision to undo
-	var appliedTuning models.Decisions
-	var events []models.TuneEvent
-
-	err := sa.db.GetAssetData(ctx, models.ReportTuningDecided, tenantID, assetID, &events)
+	// the decisions for the agent; without them nothing is written, as that would remove them
+	stored, err := sa.s3.GetDecisions(ctx, tenantID, assetID)
 	if err != nil {
-		log.WithContext(ctx).Warnf("failed to get decided tuning events from intelligence, err: %v", err)
+		return errors.Wrap(err, "failed to get decided tuning events")
 	}
-	appliedTuning, err = sa.s3.GetDecisions(ctx, tenantID, assetID)
-	if err != nil {
-		log.WithContext(ctx).Warnf("failed to get decided tuning events from s3 repo, err: %v", err)
-	}
-
-	log.WithContext(ctx).Debugf("got decisions; from shared storage: %+v, from repo: %+v", appliedTuning, events)
-
-	appliedTuning = mergeTuneEvents(appliedTuning, events)
-
-	log.WithContext(ctx).Debugf("merged decisions: %+v", appliedTuning)
-
-	var tuningSuggestions []models.TuneEvent
-	err = sa.db.GetAssetData(ctx, models.ReportTuning, tenantID, assetID, &tuningSuggestions)
+	var undecided []models.TuneEvent
+	err = sa.db.GetAssetData(ctx, models.ReportTuning, tenantID, assetID, &undecided)
 	if err != nil {
 		return errors.Wrap(err, "failed to get suggested tuning events")
 	}
-
-	log.WithContext(ctx).Debugf("current undecided tuning events: %+v", tuningSuggestions)
-	tuningUndecided := tuningSuggestions
-
-	undoDecisions := make([]models.TuneEvent, 0)
-	for _, tuneEvent := range tuningEvents {
-		for i, tuneEventDecided := range appliedTuning.Decisions {
-			if (tuneEventDecided.EventType == tuneEvent.EventType && tuneEventDecided.EventTitle == tuneEvent.EventTitle) ||
-				tuneEventDecided.ID == tuneEvent.ID {
-				if tuneEventDecided.Decision == tuneEvent.Decision && tuneEvent.Decision != models.DecisionUnknown {
-					break
-				}
-				// remove from decided
-				appliedTuning.Decisions[i] = appliedTuning.Decisions[0]
-				appliedTuning.Decisions = appliedTuning.Decisions[1:]
-
-				undoTuning := copyTuneEvent(tuneEventDecided)
-				undoDecisions = append(undoDecisions, undoTuning)
-
-				copyEvent := copyTuneEvent(tuneEventDecided)
-				copyEvent.Decision = tuneEvent.Decision
-				copyEvent.Enforced = false
-				if tuneEvent.Decision != models.DecisionUnknown {
-					newDecisions = append(newDecisions, copyEvent)
-				} else {
-					tuningUndecided = append(tuningUndecided, copyEvent)
-				}
-				break
-			}
-		}
-	}
-
-	log.WithContext(ctx).Debugf("undo decisions: %+v", undoDecisions)
-
-	err = sa.s3.RemoveDecisions(ctx, tenantID, assetID, undoDecisions)
+	var events []models.TuneEvent
+	err = sa.db.GetAssetData(ctx, models.ReportTuningDecided, tenantID, assetID, &events)
 	if err != nil {
-		return errors.Wrap(err, "failed to undo tuning events")
+		return errors.Wrap(err, "failed to get decided tuning events")
 	}
+	forAgent := stored.Decisions
+	decided := mergeTuneEvents(models.Decisions{Decisions: append([]models.TuneEvent{}, forAgent...)}, events).Decisions
 
-	for _, tuningEvent := range tuningEvents {
-		tuningSuggestions = tuningUndecided
-		found := false
-		for i, suggestion := range tuningSuggestions {
-			if (tuningEvent.EventType == suggestion.EventType && tuningEvent.EventTitle == suggestion.EventTitle) ||
-				tuningEvent.ID == suggestion.ID {
-				found = true
-				// remove from undecided
-				if tuningEvent.Decision == models.DecisionUnknown {
-					break
-				}
-				log.WithContext(ctx).Infof("found a suggestion %+v with decision: %+v", suggestion, tuningEvent)
-				tuningUndecided[i] = tuningUndecided[0]
-				tuningUndecided = tuningUndecided[1:]
-
-				suggestionTuning := copyTuneEvent(suggestion)
-				suggestionTuning.Decision = tuningEvent.Decision
-				suggestionTuning.Enforced = false
-
-				newDecisions = append(newDecisions, suggestionTuning)
-				break
-			}
+	changed := false
+	for _, wanted := range tuningEvents {
+		wanted = completeEvent(wanted, decided, undecided)
+		var before, suggestions []models.TuneEvent
+		before, decided = takeSame(decided, wanted)
+		suggestions, undecided = takeSame(undecided, wanted)
+		known := append(before, suggestions...)
+		if len(known) == 0 {
+			log.WithContext(ctx).Warnf("event %+v not found in suggestions list, ignoring", wanted)
+			continue
 		}
-		if !found {
-			log.WithContext(ctx).Warnf("event %+v not found in suggestions list, ignoring", tuningEvent)
+		changed = true
+		_, forAgent = takeSame(forAgent, wanted)
+		event := copyTuneEvent(known[0])
+		event.Decision = wanted.Decision
+		event.Enforced = false
+		log.WithContext(ctx).Infof("decision: %+v", event)
+		if wanted.Decision != models.DecisionUnknown {
+			decided = append(decided, event)
+			forAgent = append(forAgent, event)
+		} else if len(suggestions) > 0 {
+			undecided = append(undecided, suggestions...)
+		} else {
+			undecided = append(undecided, event)
 		}
 	}
-
-	log.WithContext(ctx).Debugf("new decisions: %+v", newDecisions)
-
-	if len(newDecisions) == 0 && len(undoDecisions) == 0 {
+	if !changed {
 		return nil
 	}
 
-	err = sa.s3.AppendDecisions(ctx, tenantID, assetID, newDecisions)
+	err = sa.s3.PostDecisions(ctx, tenantID, assetID, models.Decisions{Decisions: forAgent})
 	if err != nil {
-		return errors.Wrap(err, "failed to append new parameters")
+		return errors.Wrap(err, "failed to store the decisions")
 	}
-
-	// update data in DB
-	appliedTuning.Decisions = append(appliedTuning.Decisions, newDecisions...)
-
-	log.WithContext(ctx).Infof("still undecided tuning events: %+v", tuningUndecided)
-
-	err = sa.db.ReportAsset(
-		ctx, models.ReportTuning, tenantID, assetID, tuningUndecided,
-	)
+	err = sa.db.ReportAsset(ctx, models.ReportTuning, tenantID, assetID, undecided)
 	if err != nil {
-		log.WithContext(ctx).Errorf("failed to report asset. error %v", err)
+		return errors.Wrap(err, "failed to store the suggested tuning events")
 	}
-	err = sa.db.ReportAsset(
-		ctx, models.ReportTuningDecided, tenantID, assetID, appliedTuning.Decisions,
-	)
+	err = sa.db.ReportAsset(ctx, models.ReportTuningDecided, tenantID, assetID, decided)
 	if err != nil {
-		log.WithContext(ctx).Errorf("failed to report asset. error %v", err)
+		return errors.Wrap(err, "failed to store the decided tuning events")
 	}
-
 	return nil
 }
 
@@ -1166,12 +1137,8 @@ func (sa *StandAlone) TriggerProcess(ctx context.Context) error {
 //HandleLog insert log to logs repository
 func (sa *StandAlone) HandleLog(ctx context.Context, log *models.AgentMessage) error {
 	if log.Log != nil {
-		if len(log.Log.EventSource.AssetID) > 0 && log.Log.EventSource.AssetID[len(log.Log.EventSource.AssetID)-1] == '/' {
-			log.Log.EventSource.AssetID = log.Log.EventSource.AssetID[:len(log.Log.EventSource.AssetID)-1]
-		}
-		if len(log.Log.EventData.AssetID) > 0 && log.Log.EventData.AssetID[len(log.Log.EventData.AssetID)-1] == '/' {
-			log.Log.EventData.AssetID = log.Log.EventData.AssetID[:len(log.Log.EventSource.AssetID)-1]
-		}
+		log.Log.EventSource.AssetID = strings.TrimSuffix(log.Log.EventSource.AssetID, "/")
+		log.Log.EventData.AssetID = strings.TrimSuffix(log.Log.EventData.AssetID, "/")
 	}
 	return sa.lr.InsertLog(ctx, log)
 }
