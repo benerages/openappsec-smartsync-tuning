@@ -1,3 +1,5 @@
+// Changed in the fork of benerages, see README.md
+
 package models
 
 // Field names
@@ -12,16 +14,16 @@ const (
 	FieldNameStartTime            = "start_time"
 	FieldNameAttackTypes          = "attack_types"
 	FieldNameLogIDs               = "log_ids"
-	FieldNameLastHitEvent         = "lastHitEvent"
-	FieldNameHitCountPerAsset     = "hitCountPerAsset"
-	FieldNameHitCountPerException = "hitCountPerException"
+	FieldNameLastHitEvent         = "lasthitevent" // PostgreSQL returns the names in lowercase
+	FieldNameHitCountPerAsset     = "hitcountperasset"
+	FieldNameHitCountPerException = "hitcountperexception"
 	FieldNameURIs                 = "uris"
 	FieldNameParams               = "params"
 	FieldNameCountHigh            = "high_severity"
 	FieldNameCountCritical        = "critical_severity"
 	FieldNameTenantID             = "tenant_id"
 	FieldNameAssetID              = "assetid"
-	FieldNameExceptionID          = "exceptionId"
+	FieldNameExceptionID          = "exceptionid"
 )
 
 // GroupedData contains the grouped data returned by the query

@@ -28,6 +28,7 @@ rp:
   policyUrl: "http://policy"
 query:
   warningThreshold: "5m"
+  tenant: "d62213d2-7dda-4b14-9003-b0a407809f91" # of all agents that are managed locally
   db:
     host: "db"
     port: "5432"
