@@ -1,4 +1,11 @@
+// Changed in the fork of benerages, see README.md
+
 package models
+
+import (
+	"encoding/json"
+	"strings"
+)
 
 // ReportedAssetType is the type of the reported asset
 type ReportedAssetType string
@@ -105,6 +112,26 @@ type TuneEvent struct {
 	AttackTypes   []string `json:"attackTypes" bson:"attackTypes"`
 	Enforced      bool     `json:"enforced" bson:"enforced"`
 	PolicyVersion int      `json:"policyVersion" bson:"policyVersion"`
+}
+
+// NormalizeEventType returns the type as the agent and SmartSync write it, whatever the case of the letters
+func NormalizeEventType(eventType string) string {
+	for _, known := range []string{EventTypeSource, EventTypeURL, EventTypeParamName, EventTypeParamVal} {
+		if strings.EqualFold(eventType, known) {
+			return known
+		}
+	}
+	return eventType
+}
+
+// UnmarshalJSON normalizes the type: earlier versions stored parametername and parametervalue
+func (t *TuneEvent) UnmarshalJSON(data []byte) error {
+	type plain TuneEvent
+	if err := json.Unmarshal(data, (*plain)(t)); err != nil {
+		return err
+	}
+	t.EventType = NormalizeEventType(t.EventType)
+	return nil
 }
 
 // Statistics contains WAAP statistics

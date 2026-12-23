@@ -1,3 +1,20 @@
+> **Unofficial fork.** This is a fork of [openappsec/smartsync-tuning](https://github.com/openappsec/smartsync-tuning), maintained for use with [openappsec-ui](https://github.com/benerages/openappsec-ui) and local management. It is not affiliated with or supported by Check Point. Please report problems with this fork here, not upstream.
+
+## This fork
+
+`docker build -f build/package/Dockerfile -t openappsec-smartsync-tuning .` builds the image (x64). `ghcr.io/benerages/openappsec-smartsync-tuning` has the finished one; it replaces `ghcr.io/openappsec/smartsync-tuning` without other changes.
+
+Changes to upstream:
+
+- The types of suggestions and decisions are written as the agent and SmartSync read them, `parameterName` and `parameterValue`. Upstream writes them in lowercase letters, so decisions about parameters have no effect. Decisions that are already stored are still recognized; the file for the agent gets the new spelling with the next decision for this asset.
+- When suggestions overlap and have the same number of events, the preference for parameter names works.
+- Built with current versions of Go and Alpine, and with updated libraries. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
+- `.github/`: unit tests, a test with the other services, and the image.
+
+Known and not changed: the learning level stays at "Graduate" with local management, because the service cannot read the local policy. This only concerns the display. For the same reason upstream's tests of `internal/pkg/policy` fail; those of `internal/app/tuningdomain/v1` do not compile. The workflow runs the others.
+
+---
+
 <div align=center>
 <img src="https://i2-s3-ui-static-content-prod-10.s3.eu-west-1.amazonaws.com/elpis/tree-no-bg-256.png" width="100" height="100"> 
 <h1>openappsec/smartsync-tuning</h1>
