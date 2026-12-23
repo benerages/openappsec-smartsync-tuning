@@ -1,3 +1,5 @@
+// Changed in the fork of benerages, see README.md
+
 package query
 
 import (
@@ -433,7 +435,7 @@ func (qa *Adapter) convertGroupedDataToTuningData(columns []string, rawData []dr
 				log.Errorf("failed to scan array: %s, err: %v", rawData[i], err)
 			}
 		default:
-			data.ExtraFieldName = name
+			data.ExtraFieldName = models.NormalizeEventType(name) // PostgreSQL returns the names in lowercase
 			data.ExtraFieldValue = fmt.Sprint(rawData[i])
 		}
 	}
