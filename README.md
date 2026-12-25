@@ -16,6 +16,7 @@ Changes to upstream:
 - Requests without a value no longer lead to the suggestion `<nil>`.
 - If the storage cannot save or read a decision, the answer is an error.
 - The password of the database is neither in the log nor in the answers of `/configuration`, and may contain any character. Enter it as it is, not encoded for a URL.
+- The log level is `info`. Upstream uses `debug`, which writes much more into the log. `LOG_LEVEL=debug` turns it on again.
 - Built with current versions of Go and Alpine, and with updated libraries. Upstream uses Go 1.18 and Alpine 3.13, which no longer get fixes.
 - `.github/`: unit tests, a test with the other services, and the image.
 

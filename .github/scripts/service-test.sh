@@ -153,3 +153,7 @@ if docker logs "$name-tuning" 2>&1 | grep -q db-secret; then echo "the password 
 connections=$(docker exec "$name-db" psql -U postgres -Atc "select count(*) from pg_stat_activity where datname like 'i2%'")
 [ "$connections" -le 10 ] || { echo "$connections connections to the database are open"; exit 1; }
 echo "as expected"
+
+# debug writes whole learning files into the log
+if docker logs "$name-tuning" 2>&1 | grep -q '"eventLogLevel":"debug"'; then echo "the log has debug messages by default"; exit 1; fi
+docker logs "$name-tuning" 2>&1 | grep -q '"eventLogLevel":"info"' || { echo "the log has no messages at all"; exit 1; }
