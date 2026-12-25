@@ -10,7 +10,7 @@ etcd:
   timeout: "10s"
   dir: "waapTuning"
 log:
-  level: "debug"
+  level: "info"
 tracer:
   host: localhost:6831
   enabled: false
